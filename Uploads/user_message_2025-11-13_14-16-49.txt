@@ -1,0 +1,409 @@
+Olá, preciso criar um bot de telegram, para me enviar alertas de partidas de futebol´fazendo web scraping de um site, já possuo a ideia montada e até um bot que estava funcionando anteriormente, mas parou de funcionar.
+1 - O site onde pretendo fazer o web scraping é o https://www.totalcorner.com/match/today, exatamente dessa página, pois nela mostra os status das partidas ao vivo
+2 - De preferencia gostaria de fazer deploy em algum ambiente gratuito, se possível render ou outro que você indicar
+3 - Minhas chaves do telegram são BOT_TOKEN=7030800432:AAHI5AodWcikTehEOpF8JLaMryK9Q2I2xyI
+CHAT_ID=2015630566
+4 - Vou enviar meu index criado anteriormente para estudo, você me envia o que ele faz antes de prosseguirmos, para ver se está todo coerente
+
+Segue o index
+
+import "dotenv/config";
+import puppeteer from "puppeteer-extra";
+import pluginStealth from "puppeteer-extra-plugin-stealth";
+import axios from "axios";
+
+puppeteer.use(pluginStealth());
+
+const TELEGRAM_API = `https://api.telegram.org/bot${process.env.BOT_TOKEN}`;
+const CHAT_ID = process.env.CHAT_ID;
+const SEEN_MATCHES = new Map();
+
+let browser;
+let page;
+let ciclos = 0;
+let consecutiveErrors = 0;
+
+function calcularMediaAtaquesPorMinuto(ataques, minuto) {
+  if (!ataques || !minuto || minuto < 58) return 0;
+  return Number((ataques / minuto).toFixed(2));
+}
+
+function gerarMensagem(match, dadosFixos, eventos = []) {
+  const { placarInicial, minuto, ataquesIniciais, escanteiosIniciais } =
+    dadosFixos;
+  const fogoHome = match.dangerHomeTeam > match.dangerAwayTeam ? "🔥" : "";
+  const fogoAway = match.dangerAwayTeam > match.dangerHomeTeam ? "🔥" : "";
+
+  const header = `
+🏆 ${match.league}
+⚔️ ${match.homeTeam} ${fogoHome} vs ${fogoAway} ${match.awayTeam}
+⏱️ Minuto: ${minuto}
+📊 Placar Inicial: ${placarInicial}
+🚀 Ataques perigosos: ${ataquesIniciais}
+🚩 Escanteios Iniciais: ${escanteiosIniciais}
+`.trim();
+
+  const eventosTexto = eventos
+    .map((ev) => `${ev.tipo} ${ev.minuto} ${ev.placar} ✅`)
+    .join("\n");
+  return eventosTexto ? `${header}\n\n${eventosTexto}` : header;
+}
+
+async function iniciarBrowser() {
+  try {
+    if (browser) {
+      try {
+        await browser.close();
+      } catch {}
+    }
+
+    const chromeArgs = [
+      "--no-sandbox",
+      "--disable-setuid-sandbox",
+      "--disable-dev-shm-usage",
+      "--disable-background-networking",
+      "--disable-extensions",
+      "--disable-sync",
+      "--disable-translate",
+      "--disable-gpu",
+      "--disable-software-rasterizer",
+      "--headless=new",
+      "--hide-scrollbars",
+      "--mute-audio",
+      "--no-first-run",
+      "--no-zygote",
+      "--window-size=1366,768",
+    ];
+
+    browser = await puppeteer.launch({
+      headless: true,
+      ignoreHTTPSErrors: true,
+      executablePath:
+        process.env.PUPPETEER_EXECUTABLE_PATH ||
+        "/usr/bin/google-chrome-stable",
+      args: chromeArgs,
+      timeout: 120000, // 2 min pra ambientes lentos de boot
+    });
+
+    page = await browser.newPage();
+    await page.setViewport({ width: 1366, height: 768 });
+    await page.setUserAgent(
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
+    );
+
+    console.log("✅ Navegador inicializado no Fly.io com sucesso!");
+  } catch (error) {
+    console.error("❌ Falha crítica ao iniciar o Chrome:", error.message);
+    throw error;
+  }
+}
+
+async function navegarComSeguranca(url) {
+  for (let tentativa = 1; tentativa <= 3; tentativa++) {
+    try {
+      console.log(`🌐 Navegando para ${url} (tentativa ${tentativa}/3)...`);
+
+      await page.goto(url, {
+        waitUntil: "networkidle2",
+        timeout: 60000,
+      });
+
+      console.log("✅ Página carregada com sucesso");
+      return;
+    } catch (error) {
+      console.warn(`⚠️ Tentativa ${tentativa} falhou: ${error.message}`);
+
+      if (
+        error.message.includes("frame") ||
+        error.message.includes("Detached") ||
+        error.message.includes("detached") ||
+        error.message.includes("Target closed")
+      ) {
+        console.warn("♻️ Recriando navegador completo (frame perdido)...");
+        try {
+          await iniciarBrowser();
+        } catch (restartErr) {
+          console.error("❌ Falha ao reiniciar navegador:", restartErr.message);
+        }
+      }
+
+      if (tentativa < 3) {
+        await new Promise((r) => setTimeout(r, 5000));
+      }
+    }
+  }
+
+  throw new Error("Falha ao carregar URL após 3 tentativas");
+}
+
+async function limparCache() {
+  try {
+    await page.evaluate(() => {
+      if (window.caches) {
+        caches.keys().then((keys) => keys.forEach((key) => caches.delete(key)));
+      }
+      localStorage.clear();
+      sessionStorage.clear();
+    });
+    const cookies = await page.cookies();
+    if (cookies.length > 0) {
+      await page.deleteCookie(...cookies);
+    }
+  } catch (err) {
+    console.warn("⚠️ Falha ao limpar cache:", err.message);
+  }
+}
+
+async function buscarPartidas() {
+  try {
+    console.log("🔍 Buscando partidas em andamento...");
+
+    if (!browser || !page || page.isClosed()) {
+      console.warn("⚠️ Navegador não disponível, reiniciando...");
+      await iniciarBrowser();
+    }
+
+    const url = "https://www.totalcorner.com/match/today";
+    await navegarComSeguranca(url);
+
+    // Espera pelo seletor com timeout de 30s
+    console.log("⏳ Aguardando carregamento da tabela...");
+    const start = Date.now();
+    let selectorFound = false;
+
+    while (Date.now() - start < 30000) {
+      try {
+        const el = await page.$("tbody.tbody_match > tr");
+        if (el) {
+          selectorFound = true;
+          console.log("✅ Tabela encontrada");
+          break;
+        }
+      } catch (e) {
+        console.warn("⚠️ Erro ao buscar seletor:", e.message);
+      }
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+
+    if (!selectorFound) {
+      throw new Error("Seletor tbody.tbody_match > tr não encontrado após 30s");
+    }
+
+    const partidas = await page.evaluate(() => {
+      try {
+        const rows = document.querySelectorAll("tbody.tbody_match > tr");
+        return Array.from(rows).map((row) => {
+          const getText = (sel) =>
+            row.querySelector(sel)?.textContent.trim() || "0";
+
+          const minute = parseInt(getText(".match_status_minutes")) || null;
+          const homeTeam = getText(".match_home a > span");
+          const awayTeam = getText(".match_away a > span");
+
+          const scoreText = getText(".match_goal");
+          const [scoreHomeTeam, scoreAwayTeam] = scoreText
+            .split(" - ")
+            .map(Number);
+
+          const dangerText = getText(".match_dangerous_attacks_div");
+          const [dangerHomeTeam, dangerAwayTeam] = dangerText
+            .split(" - ")
+            .map(Number);
+
+          const cornerText = getText(".span_match_corner");
+          const [cornerHome, cornerAway] = cornerText.split(" - ").map(Number);
+
+          const league =
+            row.querySelector(".td_league a")?.textContent.trim() ||
+            "Desconhecida";
+
+          return {
+            minute,
+            homeTeam,
+            awayTeam,
+            scoreHomeTeam,
+            scoreAwayTeam,
+            dangerHomeTeam,
+            dangerAwayTeam,
+            cornerHome,
+            cornerAway,
+            league,
+          };
+        });
+      } catch {
+        return [];
+      }
+    });
+
+    await limparCache();
+
+    console.log(`⚙️ Analisando ${partidas.length} partidas...`);
+    const currentMatchKeys = new Set();
+
+    for (const match of partidas) {
+      const matchKey = `${match.homeTeam}-${match.awayTeam}-${match.league}`;
+      currentMatchKeys.add(matchKey);
+      const antigo = SEEN_MATCHES.get(matchKey);
+
+      if (!antigo) {
+        if (!match.minute || match.minute < 59 || match.minute > 65) continue;
+
+        const mediaHome = calcularMediaAtaquesPorMinuto(
+          match.dangerHomeTeam,
+          match.minute
+        );
+        const mediaAway = calcularMediaAtaquesPorMinuto(
+          match.dangerAwayTeam,
+          match.minute
+        );
+
+        const empate = match.scoreHomeTeam === match.scoreAwayTeam;
+        const diff1 = Math.abs(match.scoreHomeTeam - match.scoreAwayTeam) === 1;
+
+        if (
+          (empate && (mediaHome >= 0.9 || mediaAway >= 0.9)) ||
+          (diff1 &&
+            ((match.scoreHomeTeam < match.scoreAwayTeam && mediaHome >= 0.9) ||
+              (match.scoreAwayTeam < match.scoreHomeTeam && mediaAway >= 0.9)))
+        ) {
+          const dadosFixos = {
+            placarInicial: `${match.scoreHomeTeam} x ${match.scoreAwayTeam}`,
+            minuto: match.minute,
+            ataquesIniciais: `${match.dangerHomeTeam} - ${match.dangerAwayTeam}`,
+            escanteiosIniciais: `${match.cornerHome} - ${match.cornerAway}`,
+          };
+
+          const msg = gerarMensagem(match, dadosFixos);
+
+          try {
+            const res = await axios.post(`${TELEGRAM_API}/sendMessage`, {
+              chat_id: CHAT_ID,
+              text: msg,
+            });
+
+            SEEN_MATCHES.set(matchKey, {
+              ...match,
+              messageId: res.data.result.message_id,
+              eventos: [],
+              dadosFixos,
+            });
+
+            console.log(
+              "📩 Partida enviada:",
+              match.homeTeam,
+              "vs",
+              match.awayTeam
+            );
+          } catch (telegramErr) {
+            console.error("❌ Erro ao enviar mensagem:", telegramErr.message);
+          }
+        }
+      } else {
+        if (match.minute == null || match.minute > 100) {
+          SEEN_MATCHES.delete(matchKey);
+          console.log("🗑️ Partida finalizada:", matchKey);
+          continue;
+        }
+
+        const novosEventos = [];
+
+        if (
+          match.scoreHomeTeam !== antigo.scoreHomeTeam ||
+          match.scoreAwayTeam !== antigo.scoreAwayTeam
+        ) {
+          novosEventos.push({
+            tipo: "⚽",
+            minuto: match.minute,
+            placar: `${match.scoreHomeTeam} x ${match.scoreAwayTeam}`,
+          });
+        }
+
+        const novosCornersHome = match.cornerHome - antigo.cornerHome;
+        const novosCornersAway = match.cornerAway - antigo.cornerAway;
+
+        for (let i = 0; i < novosCornersHome; i++) {
+          novosEventos.push({ tipo: "🚩", minuto: match.minute, placar: "" });
+        }
+        for (let i = 0; i < novosCornersAway; i++) {
+          novosEventos.push({ tipo: "🚩", minuto: match.minute, placar: "" });
+        }
+
+        if (novosEventos.length > 0) {
+          const eventos = [...antigo.eventos, ...novosEventos];
+          const msg = gerarMensagem(match, antigo.dadosFixos, eventos);
+
+          try {
+            await axios.post(`${TELEGRAM_API}/editMessageText`, {
+              chat_id: CHAT_ID,
+              message_id: antigo.messageId,
+              text: msg,
+            });
+
+            SEEN_MATCHES.set(matchKey, {
+              ...match,
+              messageId: antigo.messageId,
+              dadosFixos: antigo.dadosFixos,
+              eventos,
+            });
+
+            console.log("✏️ Atualizado:", match.homeTeam, "vs", match.awayTeam);
+          } catch (telegramErr) {
+            console.error(
+              "❌ Erro ao atualizar mensagem:",
+              telegramErr.message
+            );
+          }
+        }
+      }
+    }
+
+    SEEN_MATCHES.forEach((_, key) => {
+      if (!currentMatchKeys.has(key)) {
+        SEEN_MATCHES.delete(key);
+        console.log("🗑️ Removida:", key);
+      }
+    });
+
+    consecutiveErrors = 0;
+  } catch (error) {
+    console.error("❌ Erro ao buscar partidas:", error.message);
+    consecutiveErrors++;
+
+    if (consecutiveErrors >= 3) {
+      console.error("🚨 3 erros consecutivos. Reiniciando navegador...");
+      try {
+        if (browser) await browser.close();
+      } catch (e) {
+        console.warn("⚠️ Erro ao fechar:", e.message);
+      }
+      browser = null;
+      page = null;
+      consecutiveErrors = 0;
+      await iniciarBrowser();
+    }
+  }
+}
+
+// Loop principal
+(async () => {
+  await iniciarBrowser();
+  await buscarPartidas();
+
+  setInterval(async () => {
+    await buscarPartidas();
+    ciclos++;
+
+    if (ciclos >= 50) {
+      console.log("🔁 Reiniciando navegador (manutenção de memória)...");
+      try {
+        if (browser) await browser.close();
+      } catch (e) {
+        console.warn("⚠️ Erro ao fechar:", e.message);
+      }
+      browser = null;
+      page = null;
+      ciclos = 0;
+      await iniciarBrowser();
+    }
+  }, 60000);
+})();
